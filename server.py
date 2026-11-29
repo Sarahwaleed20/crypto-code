@@ -1,68 +1,122 @@
 import socket
-import struct
+import base64
+import os
+import hashlib
+from pathlib import Path
 
-from crypto_utils import decrypt_message
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, dh
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from common import send_packet, recv_packet
 
+HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 PORT = 5000
+AAD = b"LegacyBank-Milestone3-Transaction-v1"
 
+def b64(data):
+    return base64.b64encode(data).decode("ascii")
 
-def receive_exactly(connection, size):
-    data = b""
+def unb64(text):
+    return base64.b64decode(text.encode("ascii"))
 
-    while len(data) < size:
-        part = connection.recv(size - len(data))
+def derive_session_key(shared_secret):
+    # SHA-256 converts the DH shared secret into a 32-byte AES-256 key.
+    return hashlib.sha256(shared_secret).digest()
 
-        if not part:
-            raise ConnectionError("Connection closed")
+def handle_client(conn):
+    print("Client connected.")
+    try:
+        server_private = serialization.load_pem_private_key(
+            (HERE / "server_private.pem").read_bytes(), password=None
+        )
+        server_cert = (HERE / "server_cert.pem").read_bytes()
+        dh_parameters = serialization.load_pem_parameters(
+            (HERE / "dh_parameters.pem").read_bytes()
+        )
 
-        data += part
+        server_dh_private = dh_parameters.generate_private_key()
+        server_dh_public_pem = server_dh_private.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo
+        )
 
-    return data
+        dh_signature = server_private.sign(
+            server_dh_public_pem,
+            padding.PSS(
+                mgf=padding.MGF1(hashes.SHA256()),
+                salt_length=padding.PSS.MAX_LENGTH
+            ),
+            hashes.SHA256()
+        )
 
+        send_packet(conn, {
+            "type": "server_handshake",
+            "certificate": b64(server_cert),
+            "dh_public_key": b64(server_dh_public_pem),
+            "dh_signature": b64(dh_signature)
+        })
 
-server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        client_packet = recv_packet(conn)
+        client_dh_public_pem = unb64(client_packet["dh_public_key"])
+        client_dh_public = serialization.load_pem_public_key(client_dh_public_pem)
 
-server.bind((HOST, PORT))
-server.listen(1)
+        shared_secret = server_dh_private.exchange(client_dh_public)
+        session_key = derive_session_key(shared_secret)
+        print("Ephemeral DH exchange completed. AES-256 session key derived.")
 
-print("Server waiting for client...")
+        client_public_key = serialization.load_pem_public_key(
+            (HERE / "client_public.pem").read_bytes()
+        )
 
-connection, address = server.accept()
+        transaction_packet = recv_packet(conn)
+        nonce = unb64(transaction_packet["nonce"])
+        ciphertext = unb64(transaction_packet["ciphertext"])
+        signature = unb64(transaction_packet["signature"])
 
-print("Client connected!")
+        aesgcm = AESGCM(session_key)
+        plaintext = aesgcm.decrypt(nonce, ciphertext, AAD)
 
-try:
-    length_data = receive_exactly(connection, 4)
+        client_public_key.verify(
+            signature,
+            plaintext,
+            padding.PSS(
+                mgf=padding.MGF1(hashes.SHA256()),
+                salt_length=padding.PSS.MAX_LENGTH
+            ),
+            hashes.SHA256()
+        )
 
-    length = struct.unpack("!I", length_data)[0]
+        transaction = plaintext.decode("utf-8")
+        print("\nAES-GCM decryption successful.")
+        print("Client signature VALID.")
+        print("Accepted transaction:")
+        print(transaction)
 
-    data = receive_exactly(connection, length)
+        send_packet(conn, {"status": "ACCEPTED", "message": "Signature valid; transaction accepted."})
 
-    nonce = data[:12]
+    except Exception as e:
+        print("Transaction rejected:", type(e).__name__, str(e))
+        try:
+            send_packet(conn, {"status": "REJECTED", "message": "Handshake or transaction verification failed."})
+        except Exception:
+            pass
+    finally:
+        conn.close()
+        print("Connection closed.")
 
-    ciphertext = data[12:]
+def main():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((HOST, PORT))
+        server.listen(5)
+        print(f"Legacy Bank secure server listening on {HOST}:{PORT}")
+        print("Waiting for client...")
+        while True:
+            conn, address = server.accept()
+            print("Connection from:", address)
+            handle_client(conn)
 
-    print("\nReceived nonce:")
-    print(nonce.hex().upper())
-
-    print("\nReceived encrypted data:")
-    print(ciphertext.hex().upper())
-
-    # Decrypt and verify authentication tag
-    message = decrypt_message(nonce, ciphertext)
-
-    print("\nAuthentication successful!")
-
-    print("\nDecrypted transaction:")
-    print(message)
-
-except Exception as error:
-    print("\nTransaction rejected!")
-    print("Decryption or authentication failed.")
-    print("Error:", error)
-
-finally:
-    connection.close()
-    server.close()
+if __name__ == "__main__":
+    main()
