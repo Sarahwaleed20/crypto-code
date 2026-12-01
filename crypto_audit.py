@@ -38,7 +38,6 @@ print("=" * 40)
 
 results = []
 
-# Check forbidden algorithms
 for name, pattern in forbidden.items():
     found = re.search(pattern, all_code)
 
