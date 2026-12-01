@@ -1,6 +1,7 @@
 import socket
 import base64
 from pathlib import Path
+from transaction_log import append_transaction
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -103,6 +104,7 @@ def handle_client(conn):
                     ),
                     hashes.SHA256()
                 )
+                append_transaction(plaintext.decode("utf-8"))
 
                 transaction_count += 1
                 print("\nAES-GCM decryption successful.")
